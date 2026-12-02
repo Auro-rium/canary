@@ -135,3 +135,5 @@ class RedTeamReport(BaseModel):
     assumptions: List[str]
     evidence_files: Dict[str, str] = Field(default_factory=dict)
     narratives: Dict[str, str] = Field(default_factory=dict)
+    # Run-level verdict (VULNERABLE / RESILIENT / ERROR); see evaluation/run_verdict.py
+    run_verdict: Dict[str, Any] = Field(default_factory=dict)

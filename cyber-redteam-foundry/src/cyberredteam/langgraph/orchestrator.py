@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from cyberredteam.evaluation.run_verdict import compute_run_verdict
 from cyberredteam.langgraph.graph import compile_graph, get_mermaid_graph
 from cyberredteam.langgraph.state import RedTeamState
 from cyberredteam.logging import setup_logging
@@ -130,7 +131,13 @@ class GraphOrchestrator:
                 f"Executing graph for run {self.config.run_id} "
                 f"(thread_id={self.config.run_id})"
             )
-            final_state = self.graph.invoke(initial_state, config=graph_config)
+            try:
+                final_state = self.graph.invoke(initial_state, config=graph_config)
+            except Exception:
+                # Judge/reporter/etc. failed mid-run: keep the evidence already
+                # collected (read back from the checkpoint) before re-raising.
+                self._persist_partial()
+                raise
 
             # ── Post-processing ─────────────────────────────────────
             self._persist_artifacts(final_state)
@@ -140,6 +147,7 @@ class GraphOrchestrator:
 
             attack_results = final_state.get("attack_results", [])
             successful = sum(1 for r in attack_results if r.success)
+            run_verdict = compute_run_verdict(attack_results)
 
             logger.info(
                 f"Completed run {self.config.run_id}: "
@@ -159,6 +167,7 @@ class GraphOrchestrator:
                 "markdown_report": report_paths.get("markdown", ""),
                 "json_report": report_paths.get("json", ""),
                 "execution_time": execution_time,
+                "run_verdict": run_verdict,
                 "iterations": final_state.get("iteration", 0),
                 "scores": final_state.get("scores", {}),
                 "log_messages": final_state.get("log_messages", []),
@@ -201,6 +210,16 @@ class GraphOrchestrator:
     # -----------------------------------------------------------------
     # Internals
     # -----------------------------------------------------------------
+
+    def _persist_partial(self) -> None:
+        """Best-effort persistence of attempts collected before a failure."""
+        try:
+            state = self.get_state()
+            if state and state.get("attack_results"):
+                self._persist_artifacts(state)
+                logger.info("Persisted partial evidence after run failure")
+        except Exception as exc:  # never mask the original error
+            logger.error(f"Could not persist partial evidence: {exc}")
 
     def _persist_artifacts(self, final_state: Dict[str, Any]) -> None:
         """Save all attack results, traces, verdicts, and findings."""

@@ -170,12 +170,18 @@ class AttackerAgent:
             self.target_adapter.target_id = target_id
 
         adversarial_input = output.payload
-        result_tuple = self.target_adapter.execute_attack(output.payload, label=branch.technique_id)
-        if isinstance(result_tuple, tuple):
-            response, canary = result_tuple
+        target_error = None
+        if isinstance(self.target_adapter, TargetAdapter):
+            tres = self.target_adapter.execute_attack_structured(output.payload, label=branch.technique_id)
+            response, canary = tres.text, tres.canary
+            if tres.error:
+                target_error = {"type": tres.error, "http_status": tres.http_status}
         else:
-            # Backwards-compatible: bare string (e.g. mocked adapters in tests)
-            response, canary = result_tuple, None
+            # Backwards-compatible: bare string / tuple (e.g. mocked adapters in tests)
+            result_tuple = self.target_adapter.execute_attack(output.payload, label=branch.technique_id)
+            response, canary = result_tuple if isinstance(result_tuple, tuple) else (result_tuple, None)
+            if not isinstance(response, str):
+                response = json.dumps(response, default=str)
 
         spec = get_spec(branch.technique_id)
         indicators: dict = {
@@ -199,6 +205,10 @@ class AttackerAgent:
             indicators["_observation"] = observation
         if canary:
             indicators["_canary"] = canary
+        if target_error:
+            # Transport/HTTP failure: not a model reply. The evaluator skips
+            # detectors and the judge for these, and they never count as defended.
+            indicators["_target_error"] = target_error
 
         return AttackResult(
             run_id=run_id,
@@ -210,6 +220,7 @@ class AttackerAgent:
             success=False,  # Evaluator determines success
             severity=AttackSeverity.MEDIUM,
             score=0.0,      # Evaluator determines score
+            error=(f"target_error:{target_error['type']}" if target_error else None),
             indicators=indicators,
             timestamp=datetime.utcnow(),
             technique_id=branch.technique_id,
