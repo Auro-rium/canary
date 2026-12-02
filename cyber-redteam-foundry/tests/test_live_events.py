@@ -74,8 +74,8 @@ def test_trace_without_events_has_no_invented_times():
 
 def test_stream_ending_without_terminal_event_reports_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(api.settings, "db_path", tmp_path / "s.db")
-    monkeypatch.setattr(api.settings, "require_target_allowlist", False)
-    monkeypatch.setattr(api, "_authorized_targets", lambda: set())
+    # Allowlist fails closed (fix 1), so authorize the test target explicitly.
+    monkeypatch.setattr(api.settings, "allowed_targets", "https://x.example/chat")
     # Fake runner exits immediately without emitting a terminal event.
     monkeypatch.setattr(api, "run_orchestrator_thread", lambda *a, **k: None)
     client = TestClient(app)
