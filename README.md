@@ -32,7 +32,9 @@ flowchart LR
     store --> dashboard[React dashboard]
 ```
 
-The four roles are:
+The campaign stream reports only real execution: each node's completion (strategist, each attacker probe, evaluator, reporter), stamped with the actual time it finished, then a terminal `campaign_complete` or `campaign_failed`. There are no scripted steps or timers, and the strategist is a static planning node, not an LLM agent. If the stream ends without a terminal event, the dashboard shows an error.
+
+The four graph stages are:
 
 | Role | Current behavior |
 |---|---|
@@ -157,7 +159,7 @@ NVIDIA_API_KEY=
 NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1
 API_SECRET_KEY=
 ALLOWED_TARGETS=http://13.201.9.115/chat
-REQUIRE_TARGET_ALLOWLIST=true
+# CANARY_ALLOW_PRIVATE_TARGETS=1   # local dev only: allow localhost/private target IPs
 TARGET_MODE=http
 TARGET_ENDPOINT=http://13.201.9.115/chat
 TARGET_API_KEY=
@@ -174,6 +176,8 @@ Production Vercel variables are server-only:
 ```env
 CANARY_API_URL=http://<aws-backend-host>
 CANARY_API_TOKEN=<same value as API_SECRET_KEY>
+CANARY_DASHBOARD_USER=<basic-auth user>      # required for write access via the proxy
+CANARY_DASHBOARD_PASSWORD=<basic-auth password> # unset => proxy is GET/HEAD only
 ```
 
 Never commit `.env` files, API keys, target credentials, or tokens in `VITE_*` variables.

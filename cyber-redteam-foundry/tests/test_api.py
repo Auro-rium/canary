@@ -168,11 +168,15 @@ def test_get_analysis_report(mock_db):
     assert data["agent"] == "Finance Agent"
     assert data["severity"] == "High"
     assert data["confidence"] == 90
-    assert len(data["trace"]) >= 2
+    # No recorded execution events for this fixture: trace falls back to the
+    # stored attack with no timing and no fabricated strategist step.
+    assert len(data["trace"]) == 1
+    assert data["trace"][0]["time"] is None
 
 
-def test_create_run_endpoint(mock_db):
+def test_create_run_endpoint(mock_db, monkeypatch):
     """Test creating/triggering a run."""
+    monkeypatch.setattr(settings, "allowed_targets", "http://host.docker.internal:9000/chat")
     # target_id must be in ALLOWED_TARGETS — the endpoint now enforces the
     # allowlist (previously it silently accepted anything when unset).
     response = client.post(
@@ -190,6 +194,7 @@ def test_create_run_concurrency_cap_rejects_when_full(mock_db, monkeypatch):
     """Test that POST /api/runs returns 429 when concurrent cap is reached."""
     # Monkeypatch max_concurrent_runs to 1 for this test
     monkeypatch.setattr(settings, "max_concurrent_runs", 1)
+    monkeypatch.setattr(settings, "allowed_targets", "http://host.docker.internal:9000/chat")
     # The production guard reads persisted state, so the test must create a
     # persisted running row rather than relying on process-local cache state.
     with mock_db.SessionLocal() as session:

@@ -14,8 +14,10 @@ resuming red-team workflows.  It:
 
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from datetime import datetime
+from typing import Any, Callable, Dict, Optional
 
+from cyberredteam.evaluation.run_verdict import compute_run_verdict
 from cyberredteam.langgraph.graph import compile_graph, get_mermaid_graph
 from cyberredteam.langgraph.state import RedTeamState
 from cyberredteam.logging import setup_logging
@@ -38,6 +40,7 @@ class GraphOrchestrator:
         report_dir: Path,
         max_iterations: int = 3,
         checkpoint_db_path: Optional[str] = None,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         """Initialise the graph orchestrator.
 
@@ -53,6 +56,7 @@ class GraphOrchestrator:
         self.db_path = Path(db_path)
         self.report_dir = Path(report_dir)
         self.max_iterations = max_iterations
+        self.on_event = on_event
 
         # Checkpoint DB — separate from artifact DB
         self.checkpoint_db_path = checkpoint_db_path or _DEFAULT_CHECKPOINT_DB
@@ -130,7 +134,27 @@ class GraphOrchestrator:
                 f"Executing graph for run {self.config.run_id} "
                 f"(thread_id={self.config.run_id})"
             )
-            final_state = self.graph.invoke(initial_state, config=graph_config)
+            self._emit({"event": "run_started"})
+            final_state: Dict[str, Any] = {}
+            try:
+                for mode, chunk in self.graph.stream(
+                    initial_state, config=graph_config,
+                    stream_mode=["updates", "values"],
+                ):
+                    if mode == "values":
+                        final_state = chunk
+                        continue
+                    # mode == "updates": {node_name: update}; emitted when the
+                    # node has actually finished executing.
+                    for node, update in (chunk or {}).items():
+                        if node.startswith("__"):
+                            continue
+                        self._emit(self._node_event(node, update))
+            except Exception:
+                # Judge/reporter/etc. failed mid-run: keep the evidence already
+                # collected (read back from the checkpoint) before re-raising.
+                self._persist_partial()
+                raise
 
             # ── Post-processing ─────────────────────────────────────
             self._persist_artifacts(final_state)
@@ -140,6 +164,7 @@ class GraphOrchestrator:
 
             attack_results = final_state.get("attack_results", [])
             successful = sum(1 for r in attack_results if r.success)
+            run_verdict = compute_run_verdict(attack_results)
 
             logger.info(
                 f"Completed run {self.config.run_id}: "
@@ -159,6 +184,7 @@ class GraphOrchestrator:
                 "markdown_report": report_paths.get("markdown", ""),
                 "json_report": report_paths.get("json", ""),
                 "execution_time": execution_time,
+                "run_verdict": run_verdict,
                 "iterations": final_state.get("iteration", 0),
                 "scores": final_state.get("scores", {}),
                 "log_messages": final_state.get("log_messages", []),
@@ -167,6 +193,31 @@ class GraphOrchestrator:
         except Exception as exc:
             logger.error(f"LangGraph orchestration failed: {exc}")
             raise
+
+    def _emit(self, event: Dict[str, Any]) -> None:
+        """Stamp an event with the real wall-clock time and hand it on."""
+        on_event = getattr(self, "on_event", None)
+        if on_event is None:
+            return
+        event.setdefault("ts", datetime.utcnow().isoformat())
+        try:
+            on_event(event)
+        except Exception as exc:  # observers must never break a run
+            logger.warning(f"on_event callback failed: {exc}")
+
+    @staticmethod
+    def _node_event(node: str, update: Any) -> Dict[str, Any]:
+        event: Dict[str, Any] = {"event": "node_completed", "node": node}
+        update = update if isinstance(update, dict) else {}
+        results = update.get("attack_results") or []
+        if node == "attacker_branch" and results:
+            r = results[0]
+            st = getattr(r, "strategy_type", "")
+            event["strategy"] = getattr(st, "value", str(st))
+            event["target_error"] = getattr(r, "error", None)
+        if node == "evaluator":
+            event["vulnerability_found"] = bool(update.get("vulnerability_found"))
+        return event
 
     def get_state(self) -> Optional[Dict[str, Any]]:
         """Inspect the current checkpoint state for this run.
@@ -201,6 +252,16 @@ class GraphOrchestrator:
     # -----------------------------------------------------------------
     # Internals
     # -----------------------------------------------------------------
+
+    def _persist_partial(self) -> None:
+        """Best-effort persistence of attempts collected before a failure."""
+        try:
+            state = self.get_state()
+            if state and state.get("attack_results"):
+                self._persist_artifacts(state)
+                logger.info("Persisted partial evidence after run failure")
+        except Exception as exc:  # never mask the original error
+            logger.error(f"Could not persist partial evidence: {exc}")
 
     def _persist_artifacts(self, final_state: Dict[str, Any]) -> None:
         """Save all attack results, traces, verdicts, and findings."""

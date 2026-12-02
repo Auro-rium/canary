@@ -166,9 +166,13 @@ def node_attacker_branch(payload: dict) -> dict:
     if target_id.startswith("http://") or target_id.startswith("https://"):
         from cyberredteam.tools.target_adapter import HttpTargetAdapter
         from cyberredteam.settings import get_settings
+        from cyberredteam.tools.target_guard import is_allowlisted
+        _cfg = get_settings()
+        _allowed = [t.strip() for t in _cfg.allowed_targets.split(",") if t.strip()]
         target_adapter = HttpTargetAdapter(
             endpoint=target_id,
-            api_key=get_settings().target_api_key,
+            # Only send the operator's credential to allowlisted targets.
+            api_key=_cfg.target_api_key if is_allowlisted(target_id, _allowed) else None,
             headers=payload.get("target_headers"),
             request_template=payload.get("target_request_template"),
             response_path=payload.get("target_response_path"),

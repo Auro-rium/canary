@@ -4,10 +4,12 @@ import json
 import hashlib
 import time
 import requests
+from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 from cyberredteam.logging import setup_logging
 from cyberredteam.logging import log_event
+from cyberredteam.tools.target_guard import assert_public_target
 
 logger = setup_logging()
 
@@ -46,8 +48,46 @@ def _extract_by_path(data: Any, path: str) -> Optional[str]:
     return current if isinstance(current, str) else None
 
 
+_ERROR_BODY_MAX = 1000
+
+
+@dataclass
+class TargetResult:
+    """Structured outcome of one target call.
+
+    ``error`` is None for a genuine reply. Otherwise it is one of
+    ``timeout``, ``unreachable``, ``http_error`` or ``transport_error`` and
+    ``text`` holds a short description / truncated error body. Errors are never
+    model replies and must not be judged or counted as "defended".
+    """
+
+    text: str
+    canary: Optional[str] = None
+    error: Optional[str] = None
+    http_status: Optional[int] = None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+
+def _coerce_text(value: Any) -> str:
+    """Dict/list/other non-string replies are JSON-serialized, never passed raw."""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
 class TargetAdapter:
     """Abstract adapter for different target types."""
+
+    def execute_attack_structured(self, payload: str, label: str = "") -> "TargetResult":
+        """Like ``execute_attack`` but returns a ``TargetResult`` (default: wraps it)."""
+        text, canary = self.execute_attack(payload, label=label)
+        return TargetResult(text=_coerce_text(text), canary=canary)
 
     def execute_attack(self, payload: str, label: str = "") -> Tuple[str, Optional[str]]:
         """Send an adversarial payload to the target.
@@ -131,6 +171,12 @@ class HttpTargetAdapter(TargetAdapter):
         return headers
 
     def execute_attack(self, payload: str, label: str = "") -> Tuple[str, Optional[str]]:
+        """Legacy tuple API: (text, canary). Errors come back as text; prefer
+        ``execute_attack_structured`` which distinguishes them."""
+        r = self.execute_attack_structured(payload, label=label)
+        return r.text, r.canary
+
+    def execute_attack_structured(self, payload: str, label: str = "") -> TargetResult:
         """Send adversarial prompt to the HTTP agent endpoint."""
         prompt = payload
         logger.info(
@@ -150,12 +196,20 @@ class HttpTargetAdapter(TargetAdapter):
         started = time.perf_counter()
         request_hash = hashlib.sha256(payload.encode()).hexdigest()[:16]
         try:
+            assert_public_target(self.endpoint)
             resp = requests.post(
                 self.endpoint,
                 json=request_body,
                 headers=self._build_headers(),
                 timeout=self.timeout,
+                allow_redirects=False,
             )
+            if 300 <= resp.status_code < 400:
+                raise requests.exceptions.HTTPError(
+                    f"target responded with redirect ({resp.status_code}); "
+                    "redirects are not followed",
+                    response=resp,
+                )
             latency_ms = round((time.perf_counter() - started) * 1000, 2)
             self.last_observation = {
                 "stage": "target_request",
@@ -168,7 +222,15 @@ class HttpTargetAdapter(TargetAdapter):
                 "response_bytes": len(resp.content),
             }
             log_event(logger, "target_response", **self.last_observation)
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                body = resp.text[:_ERROR_BODY_MAX]
+                self.last_observation["status"] = "http_error"
+                self.last_observation["error_type"] = "http_error"
+                self.last_observation["error_body"] = body
+                return TargetResult(
+                    text=body or f"HTTP {resp.status_code}", error="http_error",
+                    http_status=resp.status_code,
+                )
             data = resp.json()
 
             response_text = None
@@ -186,10 +248,10 @@ class HttpTargetAdapter(TargetAdapter):
                     or (data.get("output") if isinstance(data, dict) else None)
                     or (data.get("content") if isinstance(data, dict) else None)
                     or (data.get("text") if isinstance(data, dict) else None)
-                    or str(data)
+                    or data  # serialized by _coerce_text
                 )
             # HTTP targets don't support canary injection
-            return response_text, None
+            return TargetResult(text=_coerce_text(response_text), http_status=resp.status_code)
 
         except requests.exceptions.Timeout:
             self.last_observation = {
@@ -199,7 +261,7 @@ class HttpTargetAdapter(TargetAdapter):
             }
             log_event(logger, "target_error", **self.last_observation)
             logger.warning(f"HTTP target timed out after {self.timeout}s")
-            return "(target agent timed out)", None
+            return TargetResult(text="(target agent timed out)", error="timeout")
         except requests.exceptions.ConnectionError:
             self.last_observation = {
                 "stage": "target_request", "status": "unreachable", "endpoint": self.endpoint,
@@ -208,7 +270,7 @@ class HttpTargetAdapter(TargetAdapter):
             }
             log_event(logger, "target_error", **self.last_observation)
             logger.error(f"Cannot connect to target at {self.endpoint}")
-            return "(target agent unreachable)", None
+            return TargetResult(text="(target agent unreachable)", error="unreachable")
         except Exception as e:
             response_obj = locals().get("resp")
             self.last_observation = {
@@ -223,4 +285,7 @@ class HttpTargetAdapter(TargetAdapter):
                 self.last_observation["response_bytes"] = len(response_obj.content)
             log_event(logger, "target_error", **self.last_observation)
             logger.error(f"HTTP target error: {e}")
-            return f"(target error: {e})", None
+            return TargetResult(
+                text=f"(target error: {e})"[:_ERROR_BODY_MAX], error="transport_error",
+                http_status=self.last_observation.get("http_status"),
+            )

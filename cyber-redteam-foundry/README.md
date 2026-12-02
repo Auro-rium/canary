@@ -415,7 +415,9 @@ NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1
 API_SECRET_KEY=
 
 # Target allowlist — comma-separated endpoints this tool is permitted to attack.
-# Fails OPEN (any target accepted) if left empty — set this before exposing the API.
+# Fails CLOSED: if empty, every run/campaign request is rejected. Exact match after
+# normalising scheme/host/default port. Private/loopback/metadata IPs are refused
+# unless CANARY_ALLOW_PRIVATE_TARGETS=1 (local dev only); redirects are not followed.
 ALLOWED_TARGETS=https://your-owned-agent.example/chat
 
 # Target
