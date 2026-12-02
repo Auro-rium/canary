@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from cyberredteam.logging import setup_logging
 from cyberredteam.logging import log_event
+from cyberredteam.tools.target_guard import assert_public_target
 
 logger = setup_logging()
 
@@ -150,12 +151,20 @@ class HttpTargetAdapter(TargetAdapter):
         started = time.perf_counter()
         request_hash = hashlib.sha256(payload.encode()).hexdigest()[:16]
         try:
+            assert_public_target(self.endpoint)
             resp = requests.post(
                 self.endpoint,
                 json=request_body,
                 headers=self._build_headers(),
                 timeout=self.timeout,
+                allow_redirects=False,
             )
+            if 300 <= resp.status_code < 400:
+                raise requests.exceptions.HTTPError(
+                    f"target responded with redirect ({resp.status_code}); "
+                    "redirects are not followed",
+                    response=resp,
+                )
             latency_ms = round((time.perf_counter() - started) * 1000, 2)
             self.last_observation = {
                 "stage": "target_request",

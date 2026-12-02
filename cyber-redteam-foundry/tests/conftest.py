@@ -39,3 +39,9 @@ def _bypass_api_auth():
     app.dependency_overrides[require_auth] = lambda: None
     yield
     app.dependency_overrides.pop(require_auth, None)
+
+
+@pytest.fixture(autouse=True)
+def _allow_private_targets_for_tests(monkeypatch):
+    """Tests use localhost targets; security tests delete this flag."""
+    monkeypatch.setenv("CANARY_ALLOW_PRIVATE_TARGETS", "1")
