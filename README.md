@@ -157,7 +157,7 @@ NVIDIA_API_KEY=
 NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1
 API_SECRET_KEY=
 ALLOWED_TARGETS=http://13.201.9.115/chat
-REQUIRE_TARGET_ALLOWLIST=true
+# CANARY_ALLOW_PRIVATE_TARGETS=1   # local dev only: allow localhost/private target IPs
 TARGET_MODE=http
 TARGET_ENDPOINT=http://13.201.9.115/chat
 TARGET_API_KEY=
@@ -174,6 +174,8 @@ Production Vercel variables are server-only:
 ```env
 CANARY_API_URL=http://<aws-backend-host>
 CANARY_API_TOKEN=<same value as API_SECRET_KEY>
+CANARY_DASHBOARD_USER=<basic-auth user>      # required for write access via the proxy
+CANARY_DASHBOARD_PASSWORD=<basic-auth password> # unset => proxy is GET/HEAD only
 ```
 
 Never commit `.env` files, API keys, target credentials, or tokens in `VITE_*` variables.

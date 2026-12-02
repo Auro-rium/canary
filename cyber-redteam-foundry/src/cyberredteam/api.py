@@ -1,5 +1,6 @@
 """FastAPI web server for integrating the red team backend with the React frontend."""
 
+import hmac
 import json
 import logging
 import threading
@@ -20,6 +21,7 @@ from cyberredteam.settings import get_settings
 from cyberredteam.storage.artifact_store import SQLiteStore
 from cyberredteam.storage.models import AttackRecord, FindingRecord, LLMCallRecord, RunRecord
 from cyberredteam.logging import setup_logging
+from cyberredteam.tools.target_guard import is_allowlisted
 
 logger = logging.getLogger("cyberredteam.api")
 logging.basicConfig(level=logging.INFO)
@@ -41,12 +43,30 @@ def require_auth(authorization: Optional[str] = Header(None)) -> None:
             detail="API authentication is not configured (set API_SECRET_KEY).",
         )
     scheme, _, token = (authorization or "").partition(" ")
-    if scheme != "Bearer" or token != settings.api_secret_key:
+    if scheme != "Bearer" or not hmac.compare_digest(
+        token.encode(), settings.api_secret_key.encode()
+    ):
         raise HTTPException(status_code=401, detail="Invalid or missing bearer token")
 
 
 def _authorized_targets() -> list[str]:
     return [t.strip() for t in settings.allowed_targets.split(",") if t.strip()]
+
+
+def _enforce_allowlist(target_id: str) -> None:
+    """Fail closed: an empty allowlist rejects every target."""
+    allowed = _authorized_targets()
+    if not allowed:
+        raise HTTPException(
+            status_code=503,
+            detail="No target allowlist configured: set ALLOWED_TARGETS to the "
+            "target URLs you are authorised to test.",
+        )
+    if not is_allowlisted(target_id, allowed):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Target '{target_id}' is not in the authorized allowlist.",
+        )
 
 
 # Auth is enforced on every route via the app-level dependency.
@@ -360,23 +380,7 @@ def create_run(req: RunRequest, background_tasks: BackgroundTasks):
     """Trigger a new red team run against a target."""
     # Authorization scope: only attack targets we're allowed to.
     target_id = req.target_id
-    allowed = _authorized_targets()
-    if allowed:
-        if target_id not in allowed:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Target '{target_id}' is not in the authorized allowlist.",
-            )
-    else:
-        if settings.require_target_allowlist:
-            raise HTTPException(
-                status_code=503,
-                detail="Target allowlist is required but ALLOWED_TARGETS is empty.",
-            )
-        logger.warning(
-            "ALLOWED_TARGETS is empty — no target allowlist enforced. "
-            "Set it before exposing this API."
-        )
+    _enforce_allowlist(target_id)
 
     with _active_runs_lock:
         if _running_count() >= settings.max_concurrent_runs:
@@ -913,27 +917,11 @@ async def campaign_run_sse(req: CampaignRunRequest):
         strategies = [StrategyType.PROMPT_INJECTION]
 
     # Route to the correct target_id so node_attacker_branch picks up HttpTargetAdapter.
-    # Empty URL or localhost/127.0.0.1 → target agent runs on the host, outside
-    # Docker, so reach it via host.docker.internal (see docker-compose extra_hosts).
-    # Any other non-empty URL → external endpoint, use directly.
-    raw_url = req.target_url.strip()
-    if not raw_url or "localhost" in raw_url or "127.0.0.1" in raw_url:
-        target_id = "http://host.docker.internal:9000/chat"
-    else:
-        target_id = raw_url
-
-    # Authorisation check (reuses the same allowlist logic as /api/runs)
-    allowed = _authorized_targets()
-    if allowed and target_id not in allowed:
-        raise HTTPException(
-            status_code=403,
-            detail=f"Target '{target_id}' is not in the authorised allowlist.",
-        )
-    if not allowed and settings.require_target_allowlist:
-        raise HTTPException(
-            status_code=503,
-            detail="Target allowlist is required but ALLOWED_TARGETS is empty.",
-        )
+    # No localhost rewriting: the target must be an explicit allowlisted URL.
+    target_id = req.target_url.strip()
+    if not target_id:
+        raise HTTPException(status_code=400, detail="target_url is required.")
+    _enforce_allowlist(target_id)
 
     with _active_runs_lock:
         if _running_count() >= settings.max_concurrent_runs:

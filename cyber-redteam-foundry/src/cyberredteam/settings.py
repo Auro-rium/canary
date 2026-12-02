@@ -29,8 +29,7 @@ class Settings(BaseSettings):
     # Authorization scope: comma-separated list of target_ids a run may be
     # created against. When set, a run targeting anything else is rejected —
     # "attack only what you're allowed to" as a hard constraint. When empty,
-    # no allowlist is enforced (a warning is logged; do not rely on this in
-    # production).
+    # every target is rejected (fails closed).
     allowed_targets: str = ""
     require_target_allowlist: bool = False
 

@@ -1,14 +1,55 @@
+import { timingSafeEqual } from 'node:crypto'
+
 /**
- * Vercel server-side proxy for the public, read-only dashboard.
+ * Vercel server-side proxy for the Canary dashboard.
  *
- * CANARY_API_URL and CANARY_API_TOKEN are server-only environment variables.
- * Requests are authenticated server-side with the configured backend token;
- * the browser never receives that token.
+ * CANARY_API_URL and CANARY_API_TOKEN are server-only environment variables;
+ * the browser never receives the token. Callers must authenticate with HTTP
+ * Basic auth against CANARY_DASHBOARD_USER / CANARY_DASHBOARD_PASSWORD. If
+ * those are unset the proxy is read-only: GET/HEAD only, writes get 403.
  */
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a))
+  const y = Buffer.from(String(b))
+  // timingSafeEqual needs equal lengths; compare against self when they differ
+  // so the work done is similar, then force a mismatch.
+  if (x.length !== y.length) { timingSafeEqual(x, x); return false }
+  return timingSafeEqual(x, y)
+}
+
+export function checkCaller(req, env = process.env) {
+  const method = req.method || 'GET'
+  const user = env.CANARY_DASHBOARD_USER
+  const password = env.CANARY_DASHBOARD_PASSWORD
+  if (!user || !password) {
+    return ['GET', 'HEAD'].includes(method) ? { ok: true } : { ok: false, status: 403 }
+  }
+  const header = req.headers?.authorization || ''
+  const [scheme, encoded] = header.split(' ')
+  if (scheme !== 'Basic' || !encoded) return { ok: false, status: 401 }
+  const decoded = Buffer.from(encoded, 'base64').toString('utf8')
+  const i = decoded.indexOf(':')
+  if (i < 0) return { ok: false, status: 401 }
+  const userOk = safeEqual(decoded.slice(0, i), user)
+  const passOk = safeEqual(decoded.slice(i + 1), password)
+  return userOk && passOk ? { ok: true } : { ok: false, status: 401 }
+}
+
 export default async function handler(req, res) {
   const method = req.method || 'GET'
   if (!['GET', 'HEAD', 'POST', 'PUT'].includes(method)) {
     res.status(405).json({ detail: 'Method is not supported by the dashboard proxy.' })
+    return
+  }
+
+  const caller = checkCaller(req)
+  if (!caller.ok) {
+    if (caller.status === 401) {
+      res.setHeader('WWW-Authenticate', 'Basic realm="Canary"')
+      res.status(401).json({ detail: 'Authentication required.' })
+    } else {
+      res.status(403).json({ detail: 'Write access is disabled: dashboard credentials are not configured.' })
+    }
     return
   }
 
