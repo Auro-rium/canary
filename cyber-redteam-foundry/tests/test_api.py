@@ -168,7 +168,10 @@ def test_get_analysis_report(mock_db):
     assert data["agent"] == "Finance Agent"
     assert data["severity"] == "High"
     assert data["confidence"] == 90
-    assert len(data["trace"]) >= 2
+    # No recorded execution events for this fixture: trace falls back to the
+    # stored attack with no timing and no fabricated strategist step.
+    assert len(data["trace"]) == 1
+    assert data["trace"][0]["time"] is None
 
 
 def test_create_run_endpoint(mock_db, monkeypatch):

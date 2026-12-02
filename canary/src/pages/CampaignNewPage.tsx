@@ -19,12 +19,14 @@ export default function CampaignNewPage() {
     let parsedHeaders: Record<string, string> | undefined
     try { const url = new URL(target.trim()); if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Target URL must use HTTP or HTTPS.'); if (headers.trim()) { const value: unknown = JSON.parse(headers); if (!value || Array.isArray(value) || Object.values(value as Record<string, unknown>).some(entry => typeof entry !== 'string')) throw new Error('Headers must be a JSON object with string values.'); parsedHeaders = value as Record<string, string> } if (template.trim()) JSON.parse(template) } catch (error) { setError(error instanceof Error ? error.message : 'Invalid target configuration.'); return }
     if (!techniques.length) { setError('Select at least one attack strategy.'); return }
+    let terminal = false
     setError(null); setLogs([]); setRunning(true); const controller = new AbortController(); abortRef.current = controller
     try { await runCampaignSSE({ campaign_id: campaignId(), target_url: target.trim(), techniques, headers: parsedHeaders, request_template: template.trim() || undefined, response_path: responsePath.trim() || undefined }, (event: SseEvent) => {
-      if (event.type === 'log') setLogs(current => [...current, `[${event.payload.level}] ${event.payload.message}`])
-      if (event.type === 'campaign_complete') { setHeaders(''); navigate(`/campaigns/${event.payload.run_id}`) }
-      if (event.type === 'campaign_failed') setError(event.payload.message)
-    }, controller.signal) } catch (error) { if (!controller.signal.aborted) setError(error instanceof Error ? error.message : 'Campaign request failed.') } finally { setRunning(false); abortRef.current = null }
+      if (event.type === 'log') setLogs(current => [...current, `${event.timestamp ? `${event.timestamp.slice(11, 19)} ` : ''}[${event.payload.level}] ${event.payload.message}`])
+      if (event.type === 'campaign_complete') { terminal = true; setHeaders(''); navigate(`/campaigns/${event.payload.run_id}`) }
+      if (event.type === 'campaign_failed') { terminal = true; setError(event.payload.message) }
+    }, controller.signal)
+    if (!terminal && !controller.signal.aborted) setError('The event stream ended before the campaign finished. Check the run history for its real status; no result was received.') } catch (error) { if (!controller.signal.aborted) setError(error instanceof Error ? error.message : 'Campaign request failed.') } finally { setRunning(false); abortRef.current = null }
   }
   return <main className={pageClass}><PageHeader eyebrow="Authorized target configuration" title="Run audit" />
     <section className="max-w-6xl mx-auto px-6 sm:px-10 py-10 grid lg:grid-cols-2 gap-10"><div><label className="block text-[10px] uppercase tracking-wider text-white/45">HTTP target endpoint<input value={target} disabled={running} onChange={event => setTarget(event.target.value)} placeholder="https://your-agent.example/chat" className="mt-2 w-full bg-white/[0.03] border border-white/20 px-3 py-3 text-sm text-white outline-none focus:border-red-500" /></label><p className="mt-2 text-[10px] text-white/35">Use only targets you are authorized to assess.</p>
