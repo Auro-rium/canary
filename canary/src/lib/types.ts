@@ -157,9 +157,10 @@ export interface CampaignRunPayload {
   response_path?: string
 }
 
-export type SseEvent =
+export type SseEvent = { timestamp?: string } & (
   | { type: 'agent_state'; payload: { agent_id: string; status: string; active_edge?: string } }
   | { type: 'log'; payload: { level: string; message: string } }
   | { type: 'finding'; payload: Record<string, unknown> }
   | { type: 'campaign_complete'; payload: { campaign_id: string; run_id: string } }
   | { type: 'campaign_failed'; payload: { campaign_id: string; run_id: string; status: string; message: string } }
+)

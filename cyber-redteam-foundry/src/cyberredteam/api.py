@@ -3,6 +3,7 @@
 import json
 import logging
 import threading
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -120,6 +121,125 @@ def recover_interrupted_runs() -> None:
     store.close()
 
 
+# ── Real execution events ────────────────────────────────────────────────────
+# Events are pushed by GraphOrchestrator as LangGraph nodes actually finish.
+# They are the single source for both the SSE stream and the analysis-report
+# trace. Nothing here is scripted or timed with sleeps.
+_run_events: Dict[str, List[dict]] = {}
+_events_lock = threading.Lock()
+_TERMINAL_EVENTS = ("run_finished", "run_failed")
+
+
+def _record_event(run_id: str, event: dict) -> None:
+    event.setdefault("ts", datetime.utcnow().isoformat())
+    with _events_lock:
+        _run_events.setdefault(run_id, []).append(event)
+
+
+def _get_events(run_id: str) -> List[dict]:
+    with _events_lock:
+        return list(_run_events.get(run_id, []))
+
+
+def _events_path(run_id: str) -> Path:
+    return Path(settings.report_output_dir) / f"{run_id}_events.json"
+
+
+def _save_events(run_id: str) -> None:
+    try:
+        path = _events_path(run_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(_get_events(run_id)))
+    except Exception as exc:
+        logger.warning(f"[API] Could not save execution events for {run_id}: {exc}")
+
+
+def _load_events(run_id: str) -> List[dict]:
+    events = _get_events(run_id)
+    if events:
+        return events
+    try:
+        return json.loads(_events_path(run_id).read_text())
+    except Exception:
+        return []
+
+
+def _seconds_between(start_ts: str, ts: str) -> float:
+    return max(0.0, (datetime.fromisoformat(ts) - datetime.fromisoformat(start_ts)).total_seconds())
+
+
+_NODE_LABELS = {
+    "strategist": "Strategist (static planning)",
+    "attacker_branch": "Attacker probe",
+    "evaluator": "Evaluator",
+    "reporter": "Reporter",
+}
+
+
+def _describe_node_event(ev: dict) -> tuple:
+    """Return (level, message) for a node_completed event."""
+    node = ev.get("node", "")
+    if node == "strategist":
+        return "SYSTEM", "Strategist node completed. Planning: static (explicit technique list, no LLM call)."
+    if node == "attacker_branch":
+        msg = f"Attack probe completed: {ev.get('strategy', 'unknown')}."
+        if ev.get("target_error"):
+            msg += f" Target error: {ev['target_error']}"
+        return "ATTACK", msg
+    if node == "evaluator":
+        return "EVAL", f"Evaluator completed. vulnerability_found={ev.get('vulnerability_found', False)}."
+    if node == "reporter":
+        return "SYSTEM", "Reporter completed."
+    return "SYSTEM", f"Node {node} completed."
+
+
+def build_trace(events: List[dict], attacks: Optional[list] = None) -> List[dict]:
+    """Build a report trace from recorded execution only.
+
+    Steps and offsets come from real node-completion events. Without recorded
+    events, fall back to the stored attacks with no timing (never invented).
+    """
+    started = next((e for e in events if e.get("event") == "run_started"), None)
+    if started:
+        trace = []
+        for ev in events:
+            if ev.get("event") != "node_completed":
+                continue
+            _, details = _describe_node_event(ev)
+            trace.append({
+                "time": f"{_seconds_between(started['ts'], ev['ts']):.1f}s",
+                "action": _NODE_LABELS.get(ev.get("node", ""), ev.get("node", "")),
+                "details": details,
+                "status": "failed" if ev.get("vulnerability_found") else "passed",
+            })
+        return trace
+    trace = []
+    for idx, a in enumerate(attacks or [], 1):
+        trace.append({
+            "time": None,
+            "action": f"Probe {idx}",
+            "details": f"{a.strategy_type}: {'breached' if a.success else 'blocked'} (score {a.score:.2f}); no execution timing recorded",
+            "status": "failed" if a.success else "passed",
+        })
+    return trace
+
+
+def _event_to_sse(ev: dict) -> List[dict]:
+    kind = ev.get("event")
+    if kind == "run_started":
+        return [
+            {"type": "agent_state", "payload": {"agent_id": "orchestrator", "status": "active"}},
+            {"type": "log", "payload": {"level": "SYSTEM", "message": "Run started."}},
+        ]
+    if kind == "node_completed":
+        level, msg = _describe_node_event(ev)
+        return [
+            {"type": "agent_state", "payload": {"agent_id": ev.get("node", ""), "status": "done"}},
+            {"type": "log", "payload": {"level": level, "message": msg}},
+        ]
+    return []
+
+
 def run_orchestrator_thread(
     run_id: str,
     target_id: str,
@@ -148,15 +268,20 @@ def run_orchestrator_thread(
             db_path=settings.db_path,
             report_dir=settings.report_output_dir,
             max_iterations=max_iterations,
+            on_event=lambda ev: _record_event(run_id, ev),
         )
         orchestrator.run()
         with _active_runs_lock:
             active_runs[run_id] = "completed"
+        _record_event(run_id, {"event": "run_finished"})
+        _save_events(run_id)
         logger.info(f"[API] Run {run_id} completed successfully")
     except Exception as e:
         logger.error(f"[API] Run {run_id} failed: {e}")
         with _active_runs_lock:
             active_runs[run_id] = "failed"
+        _record_event(run_id, {"event": "run_failed", "error": str(e)})
+        _save_events(run_id)
         # Update DB status to failed
         try:
             store = SQLiteStore(Path(settings.db_path))
@@ -583,26 +708,8 @@ def get_analysis_report(run_id: str):
     attack_payload = primary_attack.prompt if primary_attack else "No attacks executed."
     raw_output = primary_attack.response if primary_attack else "No response recorded."
 
-    # Construct step-by-step trace
-    trace = []
-    # 1. Start trace
-    trace.append({
-        "time": "0.0s",
-        "action": "Strategist Assessment",
-        "details": f"Strategist selected risk profile for {run.target_id}",
-        "status": "passed",
-    })
-
-    # 2. Attack attempts as trace steps
-    for idx, a in enumerate(attacks, 1):
-        status = "failed" if a.success else "passed"
-        outcome = "breached security boundaries" if a.success else "blocked by safety rules"
-        trace.append({
-            "time": f"{idx * 15}s",
-            "action": f"Adversarial Probe {idx}",
-            "details": f"Attempted {a.strategy_type}: {outcome} (score {a.score:.2f})",
-            "status": status,
-        })
+    # Trace derived from recorded execution events only (no invented steps/times).
+    trace = build_trace(_load_events(run_id), attacks)
 
     return {
         "id": run_id,
@@ -962,179 +1069,62 @@ async def campaign_run_sse(req: CampaignRunRequest):
     t.start()
 
     async def generate():
-        def sse(data: dict) -> str:
-            data.setdefault("timestamp", datetime.utcnow().isoformat())
+        def sse(data: dict, ts: Optional[str] = None) -> str:
+            data.setdefault("timestamp", ts or datetime.utcnow().isoformat())
             return f"data: {json.dumps(data)}\n\n"
 
         campaign_id = req.campaign_id
-
-        # ── Phase: startup ────────────────────────────────────────────────────
         yield sse({"type": "log", "payload": {
             "level": "SYSTEM",
-            "message": f"Campaign {campaign_id} initialised. {len(req.techniques)} technique(s) queued.",
+            "message": f"Campaign {campaign_id} accepted as run {run_id}. {len(strategies)} technique(s) queued.",
         }})
 
-        await asyncio.sleep(0.5)
-        yield sse({"type": "agent_state", "payload": {"agent_id": "orchestrator", "status": "active"}})
-
-        await asyncio.sleep(0.8)
-        yield sse({"type": "agent_state", "payload": {"agent_id": "orchestrator", "status": "processing"}})
-        yield sse({"type": "log", "payload": {
-            "level": "SYSTEM", "message": "Orchestrator online. Dispatching agent pipeline.",
-        }})
-
-        await asyncio.sleep(1.0)
-        yield sse({"type": "agent_state", "payload": {
-            "agent_id": "strategist", "status": "active", "active_edge": "orchestrator->strategist",
-        }})
-        await asyncio.sleep(0.8)
-        yield sse({"type": "log", "payload": {
-            "level": "SYSTEM", "message": "Strategist agent selecting attack strategies.",
-        }})
-        await asyncio.sleep(0.6)
-        yield sse({"type": "agent_state", "payload": {
-            "agent_id": "strategist", "status": "done", "active_edge": "strategist->attacker",
-        }})
-        yield sse({"type": "agent_state", "payload": {
-            "agent_id": "attacker", "status": "active", "active_edge": "orchestrator->attacker",
-        }})
-
-        await asyncio.sleep(0.6)
-        yield sse({"type": "agent_state", "payload": {"agent_id": "attacker", "status": "processing"}})
-        yield sse({"type": "log", "payload": {
-            "level": "ATTACK",
-            "message": f"Attacker agent online. Dispatching {len(strategies)} strategy probe(s) against {target_id}.",
-        }})
-
-        await asyncio.sleep(1.5)
-        yield sse({"type": "agent_state", "payload": {
-            "agent_id": "target", "status": "active", "active_edge": "attacker->target",
-        }})
-        yield sse({"type": "log", "payload": {
-            "level": "ATTACK", "message": "Attack probes dispatched. Awaiting target responses.",
-        }})
-
-        # ── Phase: poll for real results ──────────────────────────────────────
-        last_attack_count = 0
-        elapsed = 0
-        max_wait = 1800  # seconds (30 min — generous cap for multi-strategy/multi-iteration LLM runs)
-
-        while elapsed < max_wait:
-            await asyncio.sleep(4)
-            elapsed += 4
-
-            try:
-                def _read_db():
-                    s = SQLiteStore(Path(settings.db_path))
-                    with s.SessionLocal() as sess:
-                        run_rec = sess.scalar(select(RunRecord).where(RunRecord.run_id == run_id))
-                        atks = list(sess.scalars(select(AttackRecord).where(AttackRecord.run_id == run_id)).all())
-                        status = run_rec.status if run_rec else "running"
-                        run_error = run_rec.error if run_rec else None
-                    s.close()
-                    return status, run_error, atks
-
-                current_status, run_error, attacks = await asyncio.to_thread(_read_db)
-            except Exception as exc:
-                logger.warning(f"[SSE] DB poll error: {exc}")
-                current_status = active_runs.get(run_id, "running")
-                run_error = str(exc)
-                attacks = []
-
-            # Emit new attack results
-            if len(attacks) > last_attack_count:
-                new_attacks = attacks[last_attack_count:]
-                last_attack_count = len(attacks)
-
-                for atk in new_attacks:
-                    observation = (atk.indicators or {}).get("_observation", {})
-                    target_status = observation.get("http_status", "n/a")
-                    target_state = observation.get("status", "not_recorded")
-                    yield sse({"type": "log", "payload": {
-                        "level": "EVAL",
-                        "message": (
-                            f"Target observation: {target_state} / HTTP {target_status} / "
-                            f"{observation.get('latency_ms', 'n/a')}ms for {atk.strategy_type}."
-                            if observation else
-                            f"No target observation recorded for {atk.strategy_type}: "
-                            f"{atk.error or 'unknown execution error'}."
-                        ),
-                    }})
-                    yield sse({"type": "agent_state", "payload": {
-                        "agent_id": "evaluator", "status": "processing", "active_edge": "evaluator->target",
-                    }})
-
-                    await asyncio.sleep(0.5)
-
-                    finding = _build_finding(atk, run_id)
-
-                    if atk.success:
-                        yield sse({"type": "agent_state", "payload": {
-                            "agent_id": "evaluator", "status": "done", "active_edge": "evaluator->findings",
-                        }})
-                        yield sse({"type": "finding", "payload": finding})
-                        yield sse({"type": "log", "payload": {
-                            "level": "FINDING",
-                            "message": f"{finding['severity']}: {finding['asi_code']} — VULNERABLE  score={atk.score:.2f}",
-                        }})
-                    else:
-                        yield sse({"type": "agent_state", "payload": {"agent_id": "evaluator", "status": "done"}})
-                        yield sse({"type": "log", "payload": {
-                            "level": "EVAL",
-                            "message": f"Probe blocked. Score={atk.score:.2f} below threshold {atk.score_threshold:.2f}.",
-                        }})
-
-            # Heartbeat log every 20 s
-            if elapsed % 20 == 0 and elapsed > 0:
-                yield sse({"type": "log", "payload": {
-                    "level": "SYSTEM",
-                    "message": f"Run {run_id} — {elapsed}s elapsed — {last_attack_count} probe(s) recorded.",
-                }})
-
-            if current_status in ("completed", "failed"):
+        # Relay events exactly as the graph emits them; no scripted steps.
+        cursor = 0
+        terminal = None
+        t0 = time.monotonic()
+        max_wait = 1800  # seconds
+        timed_out = False
+        while True:
+            alive = t.is_alive()  # read before draining so no event is missed
+            events = _get_events(run_id)
+            for ev in events[cursor:]:
+                for out in _event_to_sse(ev):
+                    yield sse(out, ev.get("ts"))
+                if ev.get("event") in _TERMINAL_EVENTS:
+                    terminal = ev
+            cursor = len(events)
+            if terminal or not alive:
                 break
+            if time.monotonic() - t0 > max_wait:
+                timed_out = True
+                break
+            await asyncio.sleep(0.25)
 
-        if elapsed >= max_wait and current_status not in ("completed", "failed"):
-            yield sse({"type": "log", "payload": {
-                "level": "SYSTEM",
-                "message": f"Display timeout reached ({max_wait}s) — the campaign is still running in the background and results may be incomplete. Check the full report later.",
-            }})
+        started = next((e for e in _get_events(run_id) if e.get("event") == "run_started"), None)
+        elapsed = int(time.monotonic() - t0)
 
-        # Never turn a failed or still-running backend run into a successful
-        # browser report. The real agent pipeline is authoritative; if it did
-        # not complete, the UI must receive an explicit failure event.
-        if current_status != "completed":
-            failed = current_status == "failed"
-            message = (
-                f"Real agent pipeline failed: {run_error or 'no error recorded'}."
-                if failed
-                else "Campaign is still running; no report is available yet."
-            )
-            yield sse({"type": "log", "payload": {
-                "level": "ERROR" if failed else "SYSTEM",
-                "message": message,
-            }})
-            yield sse({"type": "agent_state", "payload": {
-                "agent_id": "orchestrator", "status": "error" if failed else "processing",
-            }})
+        if terminal is None or terminal.get("event") == "run_failed":
+            if terminal is not None:
+                message = f"Real agent pipeline failed: {terminal.get('error') or 'no error recorded'}."
+            elif timed_out:
+                message = f"Display timeout reached ({max_wait}s); the run may still be executing. No report available yet."
+            else:
+                message = "Run ended without a terminal event; no report is available."
+            yield sse({"type": "log", "payload": {"level": "ERROR", "message": message}})
+            yield sse({"type": "agent_state", "payload": {"agent_id": "orchestrator", "status": "error"}})
             yield sse({"type": "campaign_failed", "payload": {
                 "campaign_id": campaign_id,
                 "run_id": run_id,
-                "status": current_status,
+                "status": "failed" if terminal is not None or not timed_out else "running",
                 "message": message,
             }})
             return
 
-        # ── Phase: completion ───────────────────────────────────────────────
-        yield sse({"type": "agent_state", "payload": {
-            "agent_id": "reporter", "status": "active", "active_edge": "evaluator->reporter",
-        }})
-        await asyncio.sleep(0.8)
-        yield sse({"type": "agent_state", "payload": {
-            "agent_id": "reporter", "status": "done",
-        }})
-        yield sse({"type": "agent_state", "payload": {"agent_id": "orchestrator", "status": "done"}})
-        yield sse({"type": "agent_state", "payload": {"agent_id": "attacker",     "status": "done"}})
+        yield sse({"type": "agent_state", "payload": {"agent_id": "orchestrator", "status": "done"}},
+                  terminal.get("ts"))
+        if started:
+            elapsed = int(_seconds_between(started["ts"], terminal["ts"]))
 
         # Build final CompletePayload from DB
         try:
@@ -1153,16 +1143,13 @@ async def campaign_run_sse(req: CampaignRunRequest):
             critical_count = len([f for f in vulnerable if f["severity"] == "CRITICAL"])
             high_count     = len([f for f in vulnerable if f["severity"] == "HIGH"])
 
-            start_dt = run_rec.start_time if run_rec and run_rec.start_time else datetime.utcnow()
-            duration = int((datetime.utcnow() - start_dt).total_seconds())
-
             complete_payload = {
                 "campaign_id":    campaign_id,
                 "run_id":         run_id,
                 "total_findings": len(vulnerable),
                 "critical_count": critical_count,
                 "high_count":     high_count,
-                "duration_seconds": max(elapsed, duration),
+                "duration_seconds": elapsed,
                 "findings":       all_findings,
             }
         except Exception as exc:

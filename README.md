@@ -32,7 +32,9 @@ flowchart LR
     store --> dashboard[React dashboard]
 ```
 
-The four roles are:
+The campaign stream reports only real execution: each node's completion (strategist, each attacker probe, evaluator, reporter), stamped with the actual time it finished, then a terminal `campaign_complete` or `campaign_failed`. There are no scripted steps or timers, and the strategist is a static planning node, not an LLM agent. If the stream ends without a terminal event, the dashboard shows an error.
+
+The four graph stages are:
 
 | Role | Current behavior |
 |---|---|

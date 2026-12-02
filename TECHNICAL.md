@@ -50,6 +50,10 @@ strategist
   → reporter   [otherwise]
 ```
 
+### Execution events
+
+`GraphOrchestrator` streams LangGraph `updates` and calls an `on_event` hook as each node actually completes. The API relays these as SSE with real timestamps and saves them to `<run_id>_events.json`; the analysis-report trace is built from that file only (no invented durations or steps; without it, steps carry no timing). Results are still persisted when the graph finishes.
+
 ### Strategist dispatch
 
 The default `strategist` node is deterministic. It logs the campaign's explicit strategy selection and does not call an LLM to rank, skip, or invent techniques. `dispatch_attacker_branches()` converts each selected strategy to a `StrategyType`, resolves its ASI technique specification, creates an independent `AttackBranch`, and returns one LangGraph `Send` per branch.
