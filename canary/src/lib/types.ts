@@ -65,7 +65,17 @@ export interface LlmCall {
   timestamp: string | null
 }
 
+export interface RunVerdict {
+  verdict: 'VULNERABLE' | 'RESILIENT' | 'ERROR'
+  incomplete: boolean
+  target_attempts: number
+  errored_attempts: number
+  error_share: number
+  strategies_without_replies: string[]
+}
+
 export interface RunDetail extends RunSummary {
+  run_verdict?: RunVerdict
   attacks: AttackRecord[]
   llm_calls: LlmCall[]
 }

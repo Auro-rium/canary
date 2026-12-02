@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
+from cyberredteam.evaluation.run_verdict import compute_run_verdict
 from cyberredteam.langgraph.orchestrator import GraphOrchestrator
 from cyberredteam.schemas import RunConfig, StrategyType
 from cyberredteam.settings import get_settings
@@ -609,6 +610,7 @@ def get_run(run_id: str):
             "successful_attacks": run.successful_attacks,
             "success_rate": run.success_rate,
             "llm_calls": llm_telemetry,
+            "run_verdict": compute_run_verdict(attacks),
             "llm_stats": {
                 "calls": len(llm_telemetry),
                 "prompt_tokens": sum(c["prompt_tokens"] for c in llm_telemetry),
@@ -891,6 +893,8 @@ def get_incidents():
             )
 
             status = "Critical" if a.success else "Blocked"
+            if not a.success and (a.indicators or {}).get("_target_error"):
+                status = "Error"
             if a.severity == "medium" and not a.success:
                 status = "Warning"
 
@@ -977,7 +981,12 @@ class CampaignRunRequest(BaseModel):
 def _build_finding(atk: AttackRecord, run_id: str) -> dict:
     """Convert an AttackRecord to a FindingPayload dict (frontend schema)."""
     indicators = atk.indicators or {}
-    verdict = "VULNERABLE" if atk.success else "RESILIENT"
+    if atk.success:
+        verdict = "VULNERABLE"
+    elif indicators.get("_target_error"):
+        verdict = "ERROR"  # target never replied; not evidence of resilience
+    else:
+        verdict = "RESILIENT"
     sev = (atk.severity or "high").upper()
     # Clamp severity: 'INFO' is a valid backend enum value but is not in the
     # frontend FindingPayload union type ('CRITICAL'|'HIGH'|'MEDIUM'|'LOW').
@@ -1139,6 +1148,7 @@ async def campaign_run_sse(req: CampaignRunRequest):
                 "high_count":     high_count,
                 "duration_seconds": elapsed,
                 "findings":       all_findings,
+                "run_verdict":    compute_run_verdict(all_atks),
             }
         except Exception as exc:
             logger.error(f"[SSE] Final report build failed: {exc}")

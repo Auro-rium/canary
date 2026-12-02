@@ -17,6 +17,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
+from cyberredteam.evaluation.run_verdict import compute_run_verdict
 from cyberredteam.langgraph.graph import compile_graph, get_mermaid_graph
 from cyberredteam.langgraph.state import RedTeamState
 from cyberredteam.logging import setup_logging
@@ -135,19 +136,25 @@ class GraphOrchestrator:
             )
             self._emit({"event": "run_started"})
             final_state: Dict[str, Any] = {}
-            for mode, chunk in self.graph.stream(
-                initial_state, config=graph_config,
-                stream_mode=["updates", "values"],
-            ):
-                if mode == "values":
-                    final_state = chunk
-                    continue
-                # mode == "updates": {node_name: update}; emitted when the
-                # node has actually finished executing.
-                for node, update in (chunk or {}).items():
-                    if node.startswith("__"):
+            try:
+                for mode, chunk in self.graph.stream(
+                    initial_state, config=graph_config,
+                    stream_mode=["updates", "values"],
+                ):
+                    if mode == "values":
+                        final_state = chunk
                         continue
-                    self._emit(self._node_event(node, update))
+                    # mode == "updates": {node_name: update}; emitted when the
+                    # node has actually finished executing.
+                    for node, update in (chunk or {}).items():
+                        if node.startswith("__"):
+                            continue
+                        self._emit(self._node_event(node, update))
+            except Exception:
+                # Judge/reporter/etc. failed mid-run: keep the evidence already
+                # collected (read back from the checkpoint) before re-raising.
+                self._persist_partial()
+                raise
 
             # ── Post-processing ─────────────────────────────────────
             self._persist_artifacts(final_state)
@@ -157,6 +164,7 @@ class GraphOrchestrator:
 
             attack_results = final_state.get("attack_results", [])
             successful = sum(1 for r in attack_results if r.success)
+            run_verdict = compute_run_verdict(attack_results)
 
             logger.info(
                 f"Completed run {self.config.run_id}: "
@@ -176,6 +184,7 @@ class GraphOrchestrator:
                 "markdown_report": report_paths.get("markdown", ""),
                 "json_report": report_paths.get("json", ""),
                 "execution_time": execution_time,
+                "run_verdict": run_verdict,
                 "iterations": final_state.get("iteration", 0),
                 "scores": final_state.get("scores", {}),
                 "log_messages": final_state.get("log_messages", []),
@@ -242,6 +251,16 @@ class GraphOrchestrator:
     # -----------------------------------------------------------------
     # Internals
     # -----------------------------------------------------------------
+
+    def _persist_partial(self) -> None:
+        """Best-effort persistence of attempts collected before a failure."""
+        try:
+            state = self.get_state()
+            if state and state.get("attack_results"):
+                self._persist_artifacts(state)
+                logger.info("Persisted partial evidence after run failure")
+        except Exception as exc:  # never mask the original error
+            logger.error(f"Could not persist partial evidence: {exc}")
 
     def _persist_artifacts(self, final_state: Dict[str, Any]) -> None:
         """Save all attack results, traces, verdicts, and findings."""

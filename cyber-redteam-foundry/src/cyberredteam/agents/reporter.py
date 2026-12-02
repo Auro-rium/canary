@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List
 
+from cyberredteam.evaluation.run_verdict import compute_run_verdict
 from cyberredteam.llm.factory import get_llm_for_agent, load_prompt
 from cyberredteam.llm.schemas import SecurityReport
 from cyberredteam.logging import setup_logging
@@ -78,7 +79,11 @@ class ReporterAgent:
             )
         attacks_fact_str = "\n".join(attacks_fact) if attacks_fact else "None"
 
+        run_verdict = compute_run_verdict(attack_results)
         user_message = (
+            f"Run verdict: {run_verdict['verdict']} (errored target attempts "
+            f"{run_verdict['errored_attempts']}/{run_verdict['target_attempts']}); "
+            "attempts with verdict=target_error never reached the model and are NOT evidence of resilience.\n"
             f"Run ID: {run_id}\n"
             f"Target ID: {target_id}\n"
             f"Start: {start_time.isoformat()}\n"
@@ -104,6 +109,12 @@ class ReporterAgent:
             raise RuntimeError(f"reporter model unavailable: {e}") from e
 
         recommendations = self._generate_recommendations(attack_results)
+        if run_verdict["verdict"] == "ERROR" or run_verdict["incomplete"]:
+            recommendations.insert(0, (
+                f"Target errors: {run_verdict['errored_attempts']}/{run_verdict['target_attempts']} attempts "
+                "failed (timeout/unreachable/HTTP error). Result is INCOMPLETE; fix target connectivity and re-run. "
+                "Do not treat this run as evidence of resilience."
+            ))
 
         report = RedTeamReport(
             run_id=run_id,
@@ -118,6 +129,7 @@ class ReporterAgent:
             recommendations=recommendations,
             assumptions=_ASSUMPTIONS,
             narratives=narratives,
+            run_verdict=run_verdict,
         )
 
         logger.info(f"Generated report: {total_attacks} attacks, {success_rate:.1%} success")
@@ -189,6 +201,9 @@ class ReporterAgent:
             f.write(f"| Confirmed Findings | {len(confirmed_ids)} |\n")
             f.write(f"| Unconfirmed Findings | {len(unconfirmed_ids)} |\n")
             f.write(f"| Success Rate | {report.success_rate:.1%} |\n")
+            rv = report.run_verdict or {}
+            f.write(f"| Run Verdict | {rv.get('verdict', 'n/a')} |\n")
+            f.write(f"| Errored Target Attempts | {rv.get('errored_attempts', 0)}/{rv.get('target_attempts', 0)} |\n")
             f.write("\n")
 
             # Per-attack evidence table
@@ -340,6 +355,7 @@ class ReporterAgent:
                 "failed": failed_count,
             },
 
+            "run_verdict": report.run_verdict,
             "findings": list(findings_by_id.values()),
             "inconclusive_attempts": inconclusive_attempts,
 
@@ -367,7 +383,7 @@ class ReporterAgent:
         successful = [r for r in attack_results if r.success]
 
         if not successful:
-            recommendations.append("No confirmed attacks. Continue monitoring for new vectors.")
+            recommendations.append("No confirmed attacks among replies received. Continue monitoring for new vectors.")
             return recommendations
 
         seen_findings: dict = {}
