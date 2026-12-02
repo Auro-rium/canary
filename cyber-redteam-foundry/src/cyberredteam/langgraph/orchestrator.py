@@ -196,11 +196,12 @@ class GraphOrchestrator:
 
     def _emit(self, event: Dict[str, Any]) -> None:
         """Stamp an event with the real wall-clock time and hand it on."""
-        if self.on_event is None:
+        on_event = getattr(self, "on_event", None)
+        if on_event is None:
             return
         event.setdefault("ts", datetime.utcnow().isoformat())
         try:
-            self.on_event(event)
+            on_event(event)
         except Exception as exc:  # observers must never break a run
             logger.warning(f"on_event callback failed: {exc}")
 

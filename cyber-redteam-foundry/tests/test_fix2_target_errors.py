@@ -138,7 +138,7 @@ def test_evidence_persisted_when_graph_fails(tmp_path):
     orch.store = store
     orch.max_iterations = 1
     orch.graph = MagicMock()
-    orch.graph.invoke.side_effect = RuntimeError("reporter model unavailable")
+    orch.graph.stream.side_effect = RuntimeError("reporter model unavailable")
     orch.graph.get_state.return_value = MagicMock(values={"attack_results": [res]})
     with pytest.raises(RuntimeError):
         orch.run()
